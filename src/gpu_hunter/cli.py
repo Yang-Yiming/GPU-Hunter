@@ -23,6 +23,7 @@ from .runner import (
     terminate_tree,
     verify_claim,
 )
+from .topology import TOPOLOGY_MODES, TopologyError, parse_topology
 from .watcher import HuntConfig, Hunter
 
 log = logging.getLogger("gpu-hunter")
@@ -53,6 +54,13 @@ def parse_int_list(text: str) -> list[int]:
     try:
         return parsing.parse_int_list(text)
     except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def parse_topology_arg(text: str) -> str:
+    try:
+        return parse_topology(text)
+    except TopologyError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
@@ -146,6 +154,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="preferred GPU order, e.g. 2,3 (try 2 first, then 3)")
     p.add_argument("--allow", type=parse_int_list, default=None, metavar="LIST",
                    help="only pick from these GPUs, e.g. 0,4,5")
+    p.add_argument("--topology", "--topo", dest="topology", type=parse_topology_arg,
+                   default="any", metavar="POLICY",
+                   help=f"GPU interconnect placement policy: {', '.join(TOPOLOGY_MODES)} "
+                        "(default: any; 'best' is soft, others are hard constraints)")
+    p.add_argument("--show-topology", "--show-topo", dest="show_topology",
+                   action="store_true",
+                   help="print the NVML-detected GPU interconnect topology matrix and exit")
     p.add_argument("--interval", type=_positive_float, default=5.0, metavar="SEC",
                    help="polling interval in seconds (default: 5)")
     p.add_argument("--stable-rounds", type=_positive_int, default=3, metavar="K",
@@ -333,8 +348,9 @@ def _hunt_and_run(probe, cfg: HuntConfig, ns, cmd: list[str], stop: threading.Ev
     )
     allow_desc = ",".join(map(str, sorted(cfg.allow))) if cfg.allow else "all"
     prefer_desc = ",".join(map(str, cfg.prefer)) or "-"
-    log.info("target: %d GPU(s) (%s) | candidates: %s | preference: %s",
-             cfg.need, mem_desc, allow_desc, prefer_desc)
+    topo_desc = f" | topology: {cfg.topology}" if cfg.topology != "any" else ""
+    log.info("target: %d GPU(s) (%s) | candidates: %s | preference: %s%s",
+             cfg.need, mem_desc, allow_desc, prefer_desc, topo_desc)
     log.info("strategy: poll every %.0fs, require %d consecutive idle rounds; "
              "back off and retry if the claim is lost",
              cfg.interval_s, cfg.stable_rounds)
@@ -439,6 +455,13 @@ def _setup_logging(ns) -> Progress | None:
 def _resolve_mode(ns, cmd_tokens, parser) -> str:
     has_cmd = bool(cmd_tokens)
     hold_modes = [bool(ns.reserve), bool(ns.reserve_status), bool(ns.release)]
+    if ns.show_topology:
+        if any(hold_modes) or ns.workflow or has_cmd:
+            parser.error(
+                "--show-topology cannot be combined with a command, workflow, "
+                "or --reserve/--reserve-status/--release"
+            )
+        return "show-topology"
     if sum(hold_modes) > 1:
         parser.error("--reserve, --reserve-status and --release are mutually exclusive")
     if ns.detach and not ns.reserve:
@@ -530,6 +553,7 @@ def _reserve_options(ns):
         eager=ns.eager,
         prefer=tuple(ns.prefer or ()),
         allow=frozenset(ns.allow) if ns.allow else None,
+        topology=ns.topology,
         idle_mem_mb=ns.idle_mem_mb,
         idle_util=ns.idle_util,
         interval_s=ns.interval,
@@ -636,7 +660,7 @@ def _run_reserve(ns, cmd: list[str], progress: Progress | None,
             except KeyboardInterrupt:
                 reason = "interrupted"
             state = supervisor.state
-        except reserve_mod.ReserveError as e:
+        except (reserve_mod.ReserveError, TopologyError) as e:
             log.error("%s", e)
             return 2
         except KeyboardInterrupt:
@@ -723,6 +747,22 @@ def _run_release(ns, cmd: list[str], progress: Progress | None,
             probe.close()
 
 
+def _run_show_topology() -> int:
+    from .probe import NVMLProbe, ProbeError
+
+    try:
+        with NVMLProbe() as probe:
+            topo = probe.topology()
+    except ProbeError as e:
+        log.error("%s", e)
+        return 2
+    if topo is None:
+        log.error("GPU topology could not be queried via NVML on this machine")
+        return 2
+    print(topo.format_matrix())
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     opts, cmd_tokens = split_argv(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -742,6 +782,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     elif mode == "single":
         cmd = _wrap_script(cmd)
+
+    if mode == "show-topology":
+        return _run_show_topology()
 
     hold_mode = mode in ("reserve", "reserve-status", "release")
     stop = threading.Event()
@@ -772,6 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mem_per_gpu_mb=ns.mem_per_gpu,
                     prefer=tuple(ns.prefer) if ns.prefer else (),
                     allow=frozenset(ns.allow) if ns.allow else None,
+                    topology=ns.topology,
                     idle_mem_mb=ns.idle_mem_mb,
                     idle_util=ns.idle_util,
                     interval_s=ns.interval,
@@ -794,7 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as e:
         from .probe import ProbeError
 
-        if isinstance(e, ProbeError):
+        if isinstance(e, (ProbeError, TopologyError)):
             log.error("%s", e)
             return 2
         raise

@@ -37,6 +37,15 @@ from .runner import (
     signal_group_checked,
     terminate_tree,
 )
+from .topology import (
+    HARD_TOPOLOGIES,
+    NEEDS_NVML_TOPOLOGY,
+    TopologyError,
+    feasible_candidates,
+    is_feasible,
+    parse_topology,
+    probe_topology,
+)
 from .watcher import AvailabilityTracker, HuntConfig, Hunter
 
 __all__ = [
@@ -473,6 +482,8 @@ class AcquireOptions:
     eager: bool = False              # hold cards one by one as they become available
     prefer: tuple[int, ...] = ()
     allow: frozenset[int] | None = None
+    topology: str = "any"
+    anchor: tuple[int, ...] = ()
     idle_mem_mb: int = 500
     idle_util: int = 5
     interval_s: float = 5.0
@@ -482,12 +493,25 @@ class AcquireOptions:
     confirm_s: float = HOLD_CONFIRM_S
     max_polls: int | None = None     # tests
 
-    def hunt_config(self, need: int | None = None) -> HuntConfig:
+    def __post_init__(self) -> None:
+        self.topology = parse_topology(self.topology)
+        self.anchor = tuple(sorted(set(self.anchor)))
+
+    def hunt_config(
+        self,
+        need: int | None = None,
+        *,
+        allow: frozenset[int] | None = None,
+        topology: str | None = None,
+        anchor: tuple[int, ...] | None = None,
+    ) -> HuntConfig:
         return HuntConfig(
             need=self.need if need is None else need,
             mem_per_gpu_mb=None if self.full else self.mem_mb,
             prefer=self.prefer,
-            allow=self.allow,
+            allow=self.allow if allow is None else allow,
+            topology=self.topology if topology is None else topology,
+            anchor=self.anchor if anchor is None else anchor,
             idle_mem_mb=self.idle_mem_mb,
             idle_util=self.idle_util,
             interval_s=self.interval_s,
@@ -553,10 +577,37 @@ def _eager_acquire(
     a concurrent ``--release`` can stop the acquisition.
     """
     tracker = AvailabilityTracker(opts.idle_mem_mb, opts.idle_util, opts.stable_rounds)
-    hunter = Hunter(
-        probe, opts.hunt_config(need=1), emit=emit, stop_event=stop,
-        on_attempt=on_attempt, tracker=tracker,
-    )
+    topo = probe_topology(probe)
+    base_pool: list[int] | None = None
+    if opts.need >= 2 and opts.topology != "any":
+        if opts.topology in NEEDS_NVML_TOPOLOGY and topo is None:
+            raise TopologyError(
+                f"topology={opts.topology!r} requested, but GPU topology "
+                "could not be queried via NVML"
+            )
+        if opts.topology == "best" and topo is None:
+            emit(
+                "warning: GPU topology unavailable; falling back to "
+                "standard preference order"
+            )
+        if opts.topology in HARD_TOPOLOGIES:
+            if topo is not None and topo.gpus:
+                visible = list(topo.gpus)
+            else:
+                snap0 = _snapshot(probe)
+                visible = sorted(snap0) if snap0 else []
+            if visible:
+                base_pool = [
+                    g for g in visible if opts.allow is None or g in opts.allow
+                ]
+                if not is_feasible(
+                    base_pool, opts.need, policy=opts.topology, topo=topo
+                ):
+                    raise TopologyError(
+                        f"no {opts.need} GPU(s) among {base_pool} can satisfy "
+                        f"topology={opts.topology!r}"
+                    )
+
     records: list[HogRecord] = []
     created_at: float | None = None
     expires_at: float | None = None
@@ -570,6 +621,30 @@ def _eager_acquire(
                     "hold-max expired while waiting for the remaining GPU(s); "
                     "the partially held reservation was released"
                 )
+            held_ids = tuple(rec.index for rec in records)
+            if opts.topology in HARD_TOPOLOGIES and opts.need >= 2 and base_pool is not None:
+                allowed = feasible_candidates(
+                    base_pool, opts.need, policy=opts.topology, topo=topo, anchor=held_ids
+                )
+                if not allowed:
+                    raise TopologyError(
+                        f"cannot complete {opts.need} GPU(s) for topology={opts.topology!r} "
+                        f"with held GPU(s) {list(held_ids)}"
+                    )
+                iter_cfg = opts.hunt_config(
+                    need=1,
+                    allow=frozenset(allowed),
+                    topology="any",
+                    anchor=held_ids,
+                )
+            elif opts.topology == "best" and topo is not None and held_ids:
+                iter_cfg = opts.hunt_config(need=1, topology="best", anchor=held_ids)
+            else:
+                iter_cfg = opts.hunt_config(need=1, topology="any", anchor=held_ids)
+            hunter = Hunter(
+                probe, iter_cfg, emit=emit, stop_event=stop,
+                on_attempt=on_attempt, tracker=tracker,
+            )
             gpus = hunter.hunt()
             if gpus is None:
                 raise ReserveError("reserve aborted while waiting for idle GPUs")
@@ -968,9 +1043,11 @@ class Supervisor:
                     signal_group_checked(rec.pid, rec.start_time, signal.SIGTERM)
             state.gpus = [rec for rec in state.gpus if rec not in lost]
             self.emit(f"trying to acquire {missing} GPU(s) to restore the reservation")
+            surviving = tuple(rec.index for rec in state.gpus)
             replace_opts = replace(
                 self.opts, need=missing,
                 mem_mb=self.opts.mem_mb, full=self.opts.full,
+                anchor=surviving,
             )
             if state.expires_at is not None:
                 # Replacement placeholders must never outlive the reservation:
@@ -985,7 +1062,7 @@ class Supervisor:
                     self.probe, replace_opts,
                     emit=self.emit, stop=self.stop, on_attempt=self.on_attempt,
                 )
-            except ReserveError as e:
+            except (ReserveError, TopologyError) as e:
                 self.emit(f"warning: could not restore the reservation: {e}")
             else:
                 state.gpus.extend(extra.gpus)

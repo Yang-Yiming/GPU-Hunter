@@ -5,6 +5,8 @@ import logging
 from dataclasses import dataclass
 from typing import Protocol
 
+from .topology import LinkInfo, LinkTier, Topology
+
 try:
     import pynvml
 except Exception:
@@ -19,6 +21,7 @@ class ProbeError(RuntimeError):
 
 class Probe(Protocol):
     def snapshot(self) -> dict[int, "GpuInfo"]: ...
+    def topology(self) -> Topology | None: ...
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,135 @@ def _compute_pids(handle) -> tuple[int, ...] | None:
     return None
 
 
+def _pci_bus_id(handle) -> str | None:
+    try:
+        info = pynvml.nvmlDeviceGetPciInfo(handle)
+        raw = info.busId
+        return (raw.decode() if isinstance(raw, bytes) else str(raw)).strip().lower()
+    except Exception:
+        return None
+
+
+def _nvml_topo_tier(level: int) -> LinkTier:
+    mapping = {
+        getattr(pynvml, "NVML_TOPOLOGY_INTERNAL", 0): LinkTier.PIX,
+        getattr(pynvml, "NVML_TOPOLOGY_SINGLE", 10): LinkTier.PIX,
+        getattr(pynvml, "NVML_TOPOLOGY_MULTIPLE", 20): LinkTier.PXB,
+        getattr(pynvml, "NVML_TOPOLOGY_HOSTBRIDGE", 30): LinkTier.PHB,
+        getattr(pynvml, "NVML_TOPOLOGY_NODE", 40): LinkTier.NODE,
+        getattr(pynvml, "NVML_TOPOLOGY_SYSTEM", 50): LinkTier.SYS,
+    }
+    return mapping.get(level, LinkTier.UNKNOWN)
+
+
+def _probe_nvlinks(handles: list) -> dict[tuple[int, int], int]:
+    """Return {(i, j): active_nvlink_count} for direct GPU-GPU and NVSwitch links."""
+    counts: dict[tuple[int, int], int] = {}
+    state_fn = getattr(pynvml, "nvmlDeviceGetNvLinkState", None)
+    if state_fn is None:
+        return counts
+    remote_pci_fn = getattr(
+        pynvml, "nvmlDeviceGetNvLinkRemotePciInfo_v2",
+        getattr(pynvml, "nvmlDeviceGetNvLinkRemotePciInfo", None),
+    )
+    remote_type_fn = getattr(pynvml, "nvmlDeviceGetNvLinkRemoteDeviceType", None)
+    switch_type = getattr(pynvml, "NVML_NVLINK_DEVICE_TYPE_SWITCH", None)
+    active_val = getattr(pynvml, "NVML_FEATURE_ENABLED", 1)
+    max_links = int(getattr(pynvml, "NVML_NVLINK_MAX_LINKS", 18))
+
+    bus_to_idx: dict[str, int] = {}
+    for i, h in enumerate(handles):
+        bid = _pci_bus_id(h)
+        if bid:
+            bus_to_idx[bid] = i
+
+    switch_links: dict[int, int] = {}
+    directed: dict[tuple[int, int], int] = {}
+    for i, h in enumerate(handles):
+        for link in range(max_links):
+            try:
+                if state_fn(h, link) != active_val:
+                    continue
+            except Exception:
+                break
+            if remote_type_fn is not None and switch_type is not None:
+                try:
+                    if remote_type_fn(h, link) == switch_type:
+                        switch_links[i] = switch_links.get(i, 0) + 1
+                        continue
+                except Exception:
+                    pass
+            if remote_pci_fn is not None:
+                try:
+                    rinfo = remote_pci_fn(h, link)
+                    rbid = rinfo.busId
+                    rbid = (rbid.decode() if isinstance(rbid, bytes) else str(rbid)).strip().lower()
+                except Exception:
+                    continue
+                j = bus_to_idx.get(rbid)
+                if j is not None and j != i:
+                    directed[(i, j)] = directed.get((i, j), 0) + 1
+
+    for (i, j), c in directed.items():
+        key = (i, j) if i < j else (j, i)
+        counts[key] = max(counts.get(key, 0), c)
+
+    # GPUs attached to an NVSwitch are all-to-all NVLink-connected.
+    sw_gpus = sorted(switch_links)
+    for idx, i in enumerate(sw_gpus):
+        for j in sw_gpus[idx + 1 :]:
+            key = (i, j)
+            counts[key] = max(counts.get(key, 0), min(switch_links[i], switch_links[j]))
+    return counts
+
+
+def _probe_p2p(h_a, h_b) -> bool:
+    p2p_fn = getattr(pynvml, "nvmlDeviceGetP2PStatus", None)
+    if p2p_fn is None:
+        return False
+    ok_val = getattr(pynvml, "NVML_P2P_STATUS_OK", 0)
+    read_cap = getattr(pynvml, "NVML_P2P_CAPS_INDEX_READ", 0)
+    write_cap = getattr(pynvml, "NVML_P2P_CAPS_INDEX_WRITE", 1)
+    try:
+        return (
+            p2p_fn(h_a, h_b, read_cap) == ok_val
+            and p2p_fn(h_a, h_b, write_cap) == ok_val
+        )
+    except Exception:
+        return False
+
+
+def _probe_topology(handles: list) -> Topology | None:
+    """Query the static pairwise interconnect matrix once via NVML."""
+    n = len(handles)
+    if n == 0:
+        return Topology(())
+    if n == 1:
+        return Topology((0,))
+    ancestor_fn = getattr(pynvml, "nvmlDeviceGetTopologyCommonAncestor", None)
+    nvlinks = _probe_nvlinks(handles)
+    links: dict[tuple[int, int], LinkInfo] = {}
+    known_pairs = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            nv_cnt = nvlinks.get((i, j), 0)
+            tier = LinkTier.UNKNOWN
+            if ancestor_fn is not None:
+                try:
+                    tier = _nvml_topo_tier(int(ancestor_fn(handles[i], handles[j])))
+                except Exception:
+                    tier = LinkTier.UNKNOWN
+            if nv_cnt > 0:
+                tier = LinkTier.NVLINK
+            p2p = (nv_cnt > 0) or _probe_p2p(handles[i], handles[j])
+            if tier != LinkTier.UNKNOWN or p2p:
+                known_pairs += 1
+            links[(i, j)] = LinkInfo(tier=tier, p2p=p2p, nvlink_count=nv_cnt)
+    if known_pairs == 0:
+        return None
+    return Topology(range(n), links)
+
+
 class NVMLProbe:
     """Each snapshot() call returns {gpu_index: GpuInfo}."""
 
@@ -95,7 +227,11 @@ class NVMLProbe:
             self.close()
             raise ProbeError(f"failed to enumerate GPUs: {e}") from e
         self._names = [_name_of(h) for h in self._handles]
+        self._topology: Topology | None = _probe_topology(self._handles)
         self._warned: set[int] = set()
+
+    def topology(self) -> Topology | None:
+        return self._topology
 
     def snapshot(self) -> dict[int, GpuInfo]:
         out: dict[int, GpuInfo] = {}

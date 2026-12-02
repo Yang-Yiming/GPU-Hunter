@@ -12,6 +12,15 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
 from .probe import GpuInfo, Probe
+from .topology import (
+    HARD_TOPOLOGIES,
+    NEEDS_NVML_TOPOLOGY,
+    TopologyError,
+    is_feasible,
+    parse_topology,
+    probe_topology,
+    select_gpus,
+)
 
 __all__ = [
     "AvailabilityTracker",
@@ -30,6 +39,8 @@ class HuntConfig:
     mem_per_gpu_mb: int | None = None    # free memory needed per GPU; None means fully idle
     prefer: tuple[int, ...] = ()         # preference order, e.g. (2, 3)
     allow: frozenset[int] | None = None  # only pick from these GPUs; None means all
+    topology: str = "any"                # placement policy: any, best, nvlink, p2p, pix, pxb, phb, numa, contiguous
+    anchor: tuple[int, ...] = ()         # already-held GPUs that the pick must connect with
     idle_mem_mb: int = 500               # used memory below this counts as idle
     idle_util: int = 5                   # utilization below this counts as idle
     interval_s: float = 5.0              # polling interval
@@ -37,6 +48,8 @@ class HuntConfig:
     max_polls: int | None = None         # poll limit (for tests; None means unlimited)
 
     def __post_init__(self) -> None:
+        self.topology = parse_topology(self.topology)
+        self.anchor = tuple(sorted(set(self.anchor)))
         if self.need < 1:
             raise ValueError("need must be >= 1")
         if self.interval_s <= 0:
@@ -171,6 +184,8 @@ class Hunter:
         last_status = ""
         err_streak = 0
         warned_refs = False
+        checked_topo = False
+        topo = probe_topology(self.probe)
 
         while not self.stop.is_set():
             try:
@@ -199,17 +214,48 @@ class Hunter:
                     self.emit(f"warning: configuration references nonexistent GPU ids {ghost}, ignored")
                 warned_refs = True
 
+            if snap and not checked_topo:
+                if cfg.need + len(cfg.anchor) >= 2:
+                    if cfg.topology in NEEDS_NVML_TOPOLOGY and topo is None:
+                        raise TopologyError(
+                            f"topology={cfg.topology!r} requested, but GPU topology "
+                            "could not be queried via NVML"
+                        )
+                    if cfg.topology == "best" and topo is None:
+                        self.emit(
+                            "warning: GPU topology unavailable; falling back to "
+                            "standard preference order"
+                        )
+                    if cfg.topology in HARD_TOPOLOGIES and not is_feasible(
+                        eligible, cfg.need, policy=cfg.topology, topo=topo, anchor=cfg.anchor
+                    ):
+                        suffix = f" with held GPU(s) {list(cfg.anchor)}" if cfg.anchor else ""
+                        raise TopologyError(
+                            f"no {cfg.need} GPU(s) among {eligible} can satisfy "
+                            f"topology={cfg.topology!r}{suffix}"
+                        )
+                checked_topo = True
+
             stable = tracker.stable(cfg.mem_per_gpu_mb)
-            ranked = rank_candidates((g for g in eligible if g in stable), cfg.prefer)
-            if len(ranked) >= cfg.need:
-                chosen = ranked[: cfg.need]
+            stable_eligible = [
+                g for g in eligible if g in stable and g not in cfg.anchor
+            ]
+            chosen = select_gpus(
+                stable_eligible,
+                cfg.need,
+                prefer=cfg.prefer,
+                policy=cfg.topology,
+                topo=topo,
+                anchor=cfg.anchor,
+            )
+            if chosen:
                 message = f"matched idle GPU(s) {chosen}"
                 self.emit(message)
                 if self.on_attempt is not None:
                     self.on_attempt(True, message)
                 return chosen
 
-            status = self._render(eligible, snap, tracker, cfg)
+            status = self._render(eligible, snap, tracker, cfg, stable_eligible)
             if status != last_status:
                 self.emit(status)
                 last_status = status
@@ -229,6 +275,7 @@ class Hunter:
         snap: dict[int, GpuInfo],
         tracker: AvailabilityTracker,
         cfg: HuntConfig,
+        stable_eligible: Sequence[int] = (),
     ) -> str:
         segs = []
         for gid in eligible:
@@ -240,4 +287,16 @@ class Hunter:
                 f"{gid}:{state}({streak},{info.mem_used_mb}MB,u{info.util_percent}%)"
             )
         body = " ".join(segs) if segs else "(no visible GPUs)"
-        return f"waiting | {body} | need {cfg.need} GPU(s) x {cfg.stable_rounds} stable rounds"
+        topo_note = ""
+        if cfg.topology != "any":
+            topo_note = f" topology={cfg.topology}"
+        mismatch = ""
+        if cfg.topology in HARD_TOPOLOGIES and len(stable_eligible) >= cfg.need:
+            mismatch = (
+                f" | {len(stable_eligible)} idle {list(stable_eligible)} "
+                f"fail topology={cfg.topology}"
+            )
+        return (
+            f"waiting | {body} | need {cfg.need} GPU(s){topo_note} "
+            f"x {cfg.stable_rounds} stable rounds{mismatch}"
+        )

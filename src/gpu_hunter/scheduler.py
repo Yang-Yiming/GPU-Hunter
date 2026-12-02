@@ -27,7 +27,15 @@ from .runner import (
     verify_claim,
 )
 from .spec import JobSpec, WorkflowSpec
-from .watcher import AvailabilityTracker, rank_candidates
+from .topology import (
+    HARD_TOPOLOGIES,
+    NEEDS_NVML_TOPOLOGY,
+    TopologyError,
+    is_feasible,
+    probe_topology,
+    select_gpus,
+)
+from .watcher import AvailabilityTracker
 
 log = logging.getLogger("gpu-hunter")
 
@@ -125,6 +133,8 @@ class Scheduler:
         self._auto_log_seq = 0
         self._err_streak = 0
         self._warned_refs = False
+        self._topo = probe_topology(probe)
+        self._checked_topo = False
         self._attempted_tick = False
         self._launched_tick = False
 
@@ -144,6 +154,7 @@ class Scheduler:
             if snap is not None:
                 self.tracker.update(snap, occupied=self.claimed.keys())
                 self._warn_missing_refs(snap)
+                self._check_topology(snap)
                 if self.wf.schedule == "sequential":
                     self._tick_sequential()
                 else:
@@ -209,10 +220,14 @@ class Scheduler:
             if g not in self.claimed
             and (spec.allow is None or g in spec.allow)
         ]
-        ranked = rank_candidates(cands, spec.prefer)
-        if len(ranked) < spec.gpu_num:
-            return ()
-        return tuple(ranked[: spec.gpu_num])
+        chosen = select_gpus(
+            cands,
+            spec.gpu_num,
+            prefer=spec.prefer,
+            policy=spec.topology,
+            topo=self._topo,
+        )
+        return tuple(chosen)
 
     # ---------- launch and confirmation ----------
 
@@ -431,6 +446,38 @@ class Scheduler:
                 self.emit(message)
                 self._notify("warning", message)
         self._warned_refs = True
+
+    def _check_topology(self, snap: dict) -> None:
+        if self._checked_topo or not snap:
+            return
+        visible = sorted(snap)
+        warned_best = False
+        for spec in self.wf.jobs:
+            if spec.gpu_num < 2 or spec.topology == "any":
+                continue
+            if spec.topology in NEEDS_NVML_TOPOLOGY and self._topo is None:
+                raise TopologyError(
+                    f"[{spec.name}] topology={spec.topology!r} requested, but GPU topology "
+                    "could not be queried via NVML"
+                )
+            if spec.topology == "best" and self._topo is None and not warned_best:
+                message = (
+                    "warning: GPU topology unavailable; falling back to "
+                    "standard preference order"
+                )
+                self.emit(message)
+                self._notify("warning", message)
+                warned_best = True
+                continue
+            pool = [g for g in visible if spec.allow is None or g in spec.allow]
+            if spec.topology in HARD_TOPOLOGIES and not is_feasible(
+                pool, spec.gpu_num, policy=spec.topology, topo=self._topo
+            ):
+                raise TopologyError(
+                    f"[{spec.name}] no {spec.gpu_num} GPU(s) among {pool} can satisfy "
+                    f"topology={spec.topology!r}"
+                )
+        self._checked_topo = True
 
     def _safe_snapshot(self) -> dict | None:
         try:

@@ -25,6 +25,12 @@ gpu-hunter -- python train.py
 # Need 2 GPUs, prefer GPU2 and GPU3
 gpu-hunter --gpu-num 2 --prefer 2,3 --log runs/train.log -- python train.py --epochs 100
 
+# Need 2 GPUs on the same PCIe switch (e.g. for vLLM tensor-parallel)
+gpu-hunter --gpu-num 2 --topo pix -- vllm serve meta-llama/Llama-3-8B -tp 2
+
+# Inspect the NVML-detected GPU interconnect topology matrix
+gpu-hunter --show-topo
+
 # Each GPU needs 40GB free (no compute processes; utilization must also be <= 5%)
 gpu-hunter --mem-per-gpu 40G -- bash run.sh
 ```
@@ -59,6 +65,7 @@ jobs:
   - name: pretrain       # name is used in logs and the summary; defaults to job-1..N
     cmd: python train.py --epochs 100   # strings are shlex-split; a list [python, ...] also works
     gpu-num: 4           # how many GPUs must be free at the same time
+    topology: numa       # placement policy: any, best, nvlink, p2p, pix, pxb, phb, numa, contiguous
     prefer: [0, 1]       # ranking preference (soft: fall back to other cards)
 
   - name: eval-a
@@ -91,6 +98,8 @@ Failure handling: failures are recorded and the queue continues; a summary table
 | `--mem-per-gpu SIZE` | - | Free memory required per GPU, e.g. `40G`; default requires a fully idle card |
 | `--prefer LIST` | - | Soft preference: `2,3` tries 2 first, then 3, falling back to other cards |
 | `--allow LIST` | all | Hard allow-list: only pick from the listed GPUs |
+| `--topology POLICY` / `--topo POLICY` | `any` | GPU interconnect placement policy (`any`, `best`, `nvlink`, `p2p`, `pix`, `pxb`, `phb`, `numa`, `contiguous`) |
+| `--show-topology` / `--show-topo` | - | Print the NVML-detected GPU interconnect matrix and exit |
 | `--interval SEC` / `--stable-rounds K` | 5 / 3 | Polling interval / stability window |
 | `--idle-mem SIZE` | 500M | Usage below this counts as idle (also requires utilization <= 5% and no compute processes) |
 | `--idle-util PCT` | 5 | Utilization at or below this counts as idle |
@@ -99,15 +108,18 @@ Failure handling: failures are recorded and the queue continues; a summary table
 | `-v, --verbose` | off | Full status log (default output uses compact `x` progress) |
 | `--log FILE` / `--cwd DIR` | terminal / current directory | Redirect job output / child working directory |
 
-Difference between `prefer` and `allow`:
+Difference between `prefer`, `allow` and `topology`:
 
 ```
-all GPUs -> allow filter (hard) -> stable-idle check -> prefer ranking (soft) -> take the first N
+all GPUs -> allow filter (hard) -> stable-idle check -> topology subset filter & rank -> take the best N-GPU set
 ```
 
 - `--prefer 3,2`: 3 is preferred, then 2; if neither is free, use other cards.
 - `--allow 2,3`: only 2 and 3 are allowed; other cards stay untouched even when free.
-- Multiple GPUs are taken greedily in preference order: `--prefer 3 --gpu-num 2` with {0,2,3} idle -> {3,0}.
+- `--topo pix` (or `nvlink`, `p2p`, `pxb`, `phb`, `numa`, `contiguous`): **hard** group constraint — every pair in the chosen N-GPU set must satisfy the interconnect level (tighter links like NVLink also satisfy looser levels like `pix`). If only incompatible cards are idle (e.g. GPU 1 and 7 across NUMA nodes), `gpu-hunter` keeps waiting. Impossible constraints fail fast at startup.
+- `--topo best`: **soft** preference — never blocks on topology, but picks the tightest-coupled N-GPU subset available (falling back gracefully if topology is unavailable).
+- Multiple GPUs with `--topo any` (the default) are taken greedily in preference order: `--prefer 3 --gpu-num 2` with {0,2,3} idle -> {3,0}.
+- Works across single-job mode, workflow YAML (`topology` in `defaults` or per job), and `--reserve` (including `--eager`, which dynamically restricts subsequent grabs to cards compatible with the already-held set).
 
 ## Reserving GPUs (hold mode)
 

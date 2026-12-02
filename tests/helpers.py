@@ -22,14 +22,18 @@ def gpu(index, used=100, util=0, pids=(), total=81920):
 class FakeProbe:
     """Return preset frames in order, then stay on the last frame."""
 
-    def __init__(self, frames):
+    def __init__(self, frames, topo=None):
         self._frames = list(frames)
+        self._topo = topo
         self.calls = 0
 
     def snapshot(self):
         frame = self._frames[min(self.calls, len(self._frames) - 1)]
         self.calls += 1
         return frame
+
+    def topology(self):
+        return self._topo
 
 
 def cfg(**kw):
